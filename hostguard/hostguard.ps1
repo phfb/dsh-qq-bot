@@ -5,6 +5,9 @@
   - 开机（登录）后按顺序把它们拉起来
   - 常驻看门狗：谁没了就拉谁；连续拉不起来就放弃那一个，不再无脑重启
   - 定时整机重启：到点关机重启，重启后再按顺序拉起
+  - （可选）重启后自动换新对话：开关开着时，关机前落一个标记文件
+    （<dataDir>\restart-new-session.json），插件下次启动读到它就把 QQ 的
+    会话映射清掉，等于在面板上点了「清空会话（换新一局）」
 
   配置：读 <数据目录>\config.json 里的 hostGuard* 字段
         （设置 → 插件 → dsh-qq-bot 面板上改，改完下一轮自动生效）
@@ -56,6 +59,10 @@ $Defaults = @{
   intervalSec     = 30
   readyTimeoutSec = 150
   restartDelaySec = 60
+  # 2026-12-09：重启后自动换新对话（可选，默认关）
+  newSession      = $false
+  # 插件数据目录；留空 = <BotDir>\data。只在写「换对话」标记时用得上
+  dataDir         = ''
 }
 
 function Write-Log {
@@ -102,6 +109,13 @@ function Read-BotConfig {
     $n = 0
     if ([int]::TryParse([string]$raw.hostGuardRestartDelaySec, [ref]$n) -and $n -ge 0) { $cfg.restartDelaySec = [Math]::Min($n, 3600) }
   }
+  # 2026-12-09：重启后换新对话的开关 + 插件数据目录（写标记用）
+  if ($null -ne $raw.hostGuardNewSessionAfterRestart) { $cfg.newSession = [bool]$raw.hostGuardNewSessionAfterRestart }
+  if ($null -ne $raw.dataDir) {
+    $d = [string]$raw.dataDir
+    if (-not [string]::IsNullOrWhiteSpace($d)) { $cfg.dataDir = $d.Trim() }
+  }
+  if ([string]::IsNullOrWhiteSpace($cfg.dataDir)) { $cfg.dataDir = Join-Path $BotDir 'data' }
   return $cfg
 }
 
@@ -382,6 +396,61 @@ function Test-AllGivenUp {
 
 # ── 定时整机重启 ────────────────────────────────────────────────────────
 
+<#
+  重启后换新对话的标记（2026-12-09 加）。
+
+  为什么这么绕：hostguard 和 dsh-qq-bot 是两个进程，中间隔着一次整机重启，
+  内存、命令行、环境变量都传不过去 —— 只有磁盘上的一个文件能活下来。
+
+  约定：
+    <dataDir>\restart-new-session.json   { at: 毫秒时间戳, time: 'HH:mm', by: 'hostguard' }
+  插件启动时读到它（且不超过 2 小时）就清掉 QQ 的会话映射，等同于在面板上点了
+  「清空会话（换新一局）」。插件消费一次就删掉。
+
+  两条方向的安全：
+    · 只有开关开着才写；
+    · 重启指令没下成（shutdown 退出码非 0）就把刚写的标记删掉 ——
+      否则下一次开机插件会误换一局。
+#>
+function Get-MarkerPath {
+  param($Cfg)
+  $dir = [string]$Cfg.dataDir
+  if ([string]::IsNullOrWhiteSpace($dir)) { $dir = Join-Path $BotDir 'data' }
+  return (Join-Path $dir 'restart-new-session.json')
+}
+
+function Write-RestartMarker {
+  param($Cfg, [string]$Time)
+  $path = Get-MarkerPath -Cfg $Cfg
+  $body = [ordered]@{
+    at   = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    time = $Time
+    by   = 'hostguard'
+  } | ConvertTo-Json -Compress
+  try {
+    $dir = Split-Path -Parent $path
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # 和 hostguard-state.json 一样不写 BOM —— 插件用 JSON.parse 读，BOM 会让它抛
+    [System.IO.File]::WriteAllText($path, $body, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Log 'INFO' ('已落「重启后换新对话」标记：' + $path)
+    return $path
+  } catch {
+    Write-Log 'WARN' ('写「重启后换新对话」标记失败（这次重启后不会换局）：' + $_.Exception.Message)
+    return ''
+  }
+}
+
+function Remove-RestartMarker {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return }
+  try {
+    if (Test-Path $Path) { Remove-Item -Path $Path -Force -ErrorAction Stop }
+    Write-Log 'INFO' '重启没下成，已撤掉「换新对话」标记'
+  } catch {
+    Write-Log 'WARN' ('撤标记失败（下次启动可能会换一局）：' + $_.Exception.Message)
+  }
+}
+
 function Get-RestartSlots {
   param([string]$Spec)
   $out = @()
@@ -414,15 +483,29 @@ function Invoke-ScheduledRestart {
   $delay = [int]$Cfg.restartDelaySec
   $reason = 'DSH hostguard 定时重启'
   if ($DryRun) {
-    Write-Log 'DRYRUN' ('本该重启整机（' + $hm + '，延迟 ' + $delay + ' 秒）')
+    Write-Log 'DRYRUN' ('本该重启整机（' + $hm + '，延迟 ' + $delay + ' 秒）' + $(if ($Cfg.newSession) { '，重启后换新对话' } else { '' }))
     return
   }
+
+  # 顺序有讲究：标记先落，重启指令后下。下指令失败（退出码非 0）就撤掉标记。
+  # 反过来的话，delay=0 时系统可能已经走在下电路上，来不及写文件。
+  $marker = ''
+  if ($Cfg.newSession) { $marker = Write-RestartMarker -Cfg $Cfg -Time $hm }
+
   Write-Log 'WARN' ('到点 ' + $hm + '，' + $delay + ' 秒后重启整机')
+  $code = -1
   try {
     & shutdown.exe /r /t $delay /f /c $reason 2>&1 | Out-Null
-    Write-Log 'INFO' ('重启指令已下（' + $delay + ' 秒后）。要取消：shutdown /a')
+    $code = $LASTEXITCODE
   } catch {
     Write-Log 'ERROR' ('下重启指令失败：' + $_.Exception.Message)
+  }
+
+  if ($code -eq 0) {
+    Write-Log 'INFO' ('重启指令已下（' + $delay + ' 秒后）。要取消：shutdown /a' + $(if ($marker -ne '') { '（换对话标记已落，取消后它会过期作废）' } else { '' }))
+  } else {
+    if ($marker -ne '') { Remove-RestartMarker -Path $marker }
+    Write-Log 'ERROR' ('重启指令没下成（shutdown 退出码 ' + $code + '）')
   }
 }
 
@@ -430,6 +513,7 @@ function Invoke-ScheduledRestart {
 
 function Show-Status {
   $cfg   = Read-BotConfig
+  if ([string]::IsNullOrWhiteSpace($cfg.dataDir)) { $cfg.dataDir = Join-Path $BotDir 'data' }
   $state = Read-State
   $qq    = Get-QQRunning
   $snow  = Get-SnowLumaRunning
@@ -440,6 +524,8 @@ function Show-Status {
   Write-Host '  --------------------------------------------------------'
   Write-Host ('  开关          : ' + $(if ($cfg.enabled) { '开' } else { '关' }))
   Write-Host ('  定时重启      : ' + $(if ([string]::IsNullOrWhiteSpace($cfg.restartTimes)) { '（未设置）' } else { $cfg.restartTimes }))
+  Write-Host ('  重启换对话    : ' + $(if ($cfg.newSession) { '开（重启后自动开新一局）' } else { '关' }))
+  Write-Host ('  插件数据目录  : ' + $cfg.dataDir)
   Write-Host ('  检查间隔      : ' + $cfg.intervalSec + ' 秒')
   Write-Host ('  连续失败上限  : ' + $cfg.retryLimit + ' 次')
   Write-Host ''

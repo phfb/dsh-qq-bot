@@ -354,6 +354,16 @@ export const BOT_GROUPS = [
         hint: '24 小时制，逗号分隔可以写多个。到点会先给一个倒数，期间可以 shutdown /a 取消',
       },
       {
+        key: 'hostGuardNewSessionAfterRestart',
+        path: 'hostGuardNewSessionAfterRestart',
+        label: '重启后换新对话',
+        type: 'bool',
+        hint:
+          '开着：整机重启之后不再接着上一局，等于在面板上点了「清空会话（换新一局）」。'
+          + '旧的那一局会记进会话履历，「切回历史会话」里还能翻回去。'
+          + '关机被取消、或者标记超过 2 小时，就不换',
+      },
+      {
         key: 'hostGuardRestartDelaySec',
         path: 'hostGuardRestartDelaySec',
         label: '重启前倒数（秒）',

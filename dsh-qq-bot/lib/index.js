@@ -49,6 +49,7 @@ import {
 import { OneBotClient, STATE } from './onebot.mjs'
 import { createImageStore } from './image-store.js'
 import { formatBytes, parseImageSegments, stampParts } from './images.mjs'
+import { downloadTo, extractFrames, ffmpegAvailable } from './video.mjs'
 import { renderForward } from './forward.mjs'
 import { socialEventToText } from './notice.mjs'
 import { ALLOWED_ACTIONS, checkAction, clampTarget } from './api-allowlist.mjs'
@@ -69,6 +70,7 @@ import {
   openEntry,
   saveHistory,
 } from './session-history.mjs'
+import { clearRestartMarker, inspectRestartMarker, restartMarkerPath } from './restart-new-session.mjs'
 
 /** cordis 插件名。 */
 export const name = 'dsh-qq-bot'
@@ -468,7 +470,7 @@ export function buildInboundText(
 
   const videos = collected?.videos ?? []
   if (videos.length > 0) {
-    lines.push(`[他发来 ${videos.length} 段视频 —— 我看不了视频，别假装看过，直接跟他说清楚]`)
+    lines.push(`[他发来 ${videos.length} 段视频 —— 别急着说看不了，先调 qq_video_frames（不传参数就用他最后发的这段），它会抽几帧出来给你看]`)
   }
 
   return lines.join('\n')
@@ -566,7 +568,9 @@ export function apply(ctx, rawConfig) {
   if (config.imageDir === '') config.imageDir = join(DATA_DIR, 'images')
 
   /** @type {ReturnType<typeof createImageStore> | null} */
-  let imageStore = null
+  /** 最近一段视频（qq_video_frames 抽帧用）。只在内存里，重启就清。 */
+ let lastVideo = null
+ let imageStore = null
 
   function rebuildImageStore(reason) {
     imageStore = null
@@ -836,8 +840,14 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** 落盘会话映射。 */
-  function saveMap() {
+  /**
+   * 落盘会话映射。
+   *
+   * @param {boolean} [force] 内存里是空的也照样写空（「有意清空」的场合，比如
+   *   面板上的「清空会话（换新一局）」和定时重启后的自动换局）。
+   *   平时必须 false —— 见下面那条 2026-10-28 的注释。
+   */
+  function saveMap(force = false) {
     try {
       /** @type {Record<string, {sessionId: string, createdAt: string|null}>} */
       const out = {}
@@ -846,8 +856,8 @@ export function apply(ctx, rawConfig) {
       }
       // 2026-10-28 事故：内存里 sessions 是空的（离线冒烟、异常路径重载）时，
       // 这里会把 {} 写进真实映射，QQ 那一局的 id 就此丢掉 —— 恢复只能靠手工。
-      // 现在：内存空、磁盘有 → 拒绝覆盖。
-      if (Object.keys(out).length === 0) {
+      // 现在：内存空、磁盘有 → 拒绝覆盖（有意清空走 force=true）。
+      if (!force && Object.keys(out).length === 0) {
         const onDisk = readJsonFile(mapPath)
         if (onDisk !== null && typeof onDisk === 'object' && Object.keys(onDisk).length > 0) {
           writeLog('WARN', '会话映射：内存里是空的、磁盘上有记录 —— 跳过写盘，免得把真实映射抹掉')
@@ -861,6 +871,71 @@ export function apply(ctx, rawConfig) {
   }
 
   loadMap()
+
+  /* ── 定时重启后自动换新一局（2026-12-09 加）──────────────────────────────
+   *
+   * 面板上开「重启后换新对话」之后，hostguard 到点关机前会落一个标记文件：
+   *   <dataDir>/restart-new-session.json   { at, time, by }
+   * 插件这次启动读到它，就等同于你在重启前点了「清空会话（换新一局）」：
+   * 旧局记一笔履历（reason=restart），映射清空，他下一条消息进全新的一局。
+   *
+   * 为什么正好是「清空映射」而不是「在这儿建一个会话」：
+   *   · apply() 里 `agents` 服务经常还没挂好，提前建会话要轮询重试，失败就是
+   *     一段静默的空窗；而清空映射什么都不需要，下一条消息 ensureSession
+   *     会照常建一局新的，这条路本来就是跑得最熟的。
+   *   · 面板那颗按钮走的是同一套动作，两边行为一致，出问题只查一处。
+   *
+   * 三条边界：
+   *  1. **只在启动时做一次**，不挂定时器、不碰正在跑的会话。
+   *  2. **过期就丢**（默认 2 小时）：关机被取消、他隔了一天才开机，
+   *     不能因为一个旧文件把他现在这一局换掉。
+   *  3. **失败不影响启动**：读不了、删不掉都只写一行日志。
+   */
+  function applyRestartRollover() {
+    const file = restartMarkerPath(DATA_DIR)
+    let seen
+    try {
+      seen = inspectRestartMarker(file)
+    } catch (err) {
+      writeLog('WARN', `重启换局：读标记异常（不影响启动）：${err instanceof Error ? err.message : String(err)}`)
+      return false
+    }
+    if (seen.status === 'missing') return false
+    if (seen.status !== 'valid') {
+      // 过期 / 坏数据 / 读不出来 —— 顺手删掉，别让它留到下一次启动
+      const removed = clearRestartMarker(file)
+      writeLog(
+        'INFO',
+        `重启换局：标记不可用（${seen.status}），这次不换` + (removed ? '，已删掉' : '，删不掉（下次再说）'),
+      )
+      return false
+    }
+
+    const marker = seen.marker
+    const ageMin = Math.max(0, Math.round(marker.ageMs / 60_000))
+    let closed = 0
+    for (const [uin, record] of sessions) {
+      try {
+        // 上下文百分比这里量不了（宿主刚起来），记 null 就对了
+        recordSessionEnd(uin, record, 'restart', null)
+        closed += 1
+      } catch (err) {
+        writeLog('WARN', `重启换局：${uin} 记履历失败：${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    sessions.clear()
+    // 有意清空：saveMap 平时遇到「内存空、磁盘有」会拒绝覆盖，这里必须强制写
+    saveMap(true)
+    clearRestartMarker(file)
+    writeLog(
+      'INFO',
+      `定时重启换局：标记「${marker.time || '?'}」写于 ${ageMin} 分钟前，` +
+        `${closed} 局记进会话履历，映射已清空 —— 他下一条消息会开新的一局`,
+    )
+    return true
+  }
+
+  applyRestartRollover()
 
   /* ── 上下文占用 ── */
 
@@ -1689,15 +1764,27 @@ export function apply(ctx, rawConfig) {
       const key = String(account?.key ?? '')
       if (endpoint === '' || key === '') return ''
 
+      // 中转站的模型名和参数各家不一样：老 agnes 站吃 model+size，
+      // lk888 这类只认 tt-image-* + resolution/aspect_ratio，写错就是 404。
+      const isAgnesHub = /agnes-ai\.cn/i.test(endpoint)
+      const payload = isAgnesHub
+        ? {
+            model: 'agnes-image-2.5-flash',
+            prompt,
+            size: '1024x1024',
+            extra_body: { response_format: 'url' },
+          }
+        : {
+            model: 'tt-image-2.5',
+            prompt,
+            resolution: '1K',
+            aspect_ratio: '1:1',
+            extra_body: { response_format: 'url' },
+          }
       const r = await fetch(`${endpoint}/images/generations`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'agnes-image-2.1-flash',
-          prompt,
-          size: '1024x1024',
-          extra_body: { response_format: 'url' },
-        }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(180000),
       })
       if (!r.ok) {
@@ -2652,7 +2739,9 @@ export function apply(ctx, rawConfig) {
 
     const quotedImagesMissing = Math.max(0, quotedImageSegments - quotedCount)
 
-    const nativeImages = collected.images.some((img) => img && img.block)
+    if (collected.videos.length > 0) lastVideo = collected.videos[collected.videos.length - 1]
+
+ const nativeImages = collected.images.some((img) => img && img.block)
     const gotAnything = collected.images.length > 0 || collected.files.length > 0 ||
       collected.voices.length > 0 || collected.videos.length > 0
 
@@ -3696,6 +3785,67 @@ export function apply(ctx, rawConfig) {
   /** 除 send_meme 之外的那些工具。 */
   function buildExtraTools() {
     return [
+ {
+ name: "qq_video_frames",
+ description: "看他发来的视频：把视频抽成几帧 jpg，再用 read_image 一张张看。不传参数就抽他最后发的那段。QQ 里的视频在正文里只有一行占位，不调这个就等于没看见 —— 别装作看过，也别按文件名猜内容。",
+ parameters: {
+ type: "object",
+ additionalProperties: false,
+ properties: {
+ count: { type: "number", description: "抽几帧，默认 6，最多 12。" },
+ file: { type: "string", description: "本地视频文件路径，一般不用填。" },
+ },
+ },
+ output: {
+ schema: {
+ type: "object",
+ additionalProperties: false,
+ properties: {
+ ok: { type: "boolean" },
+ note: { type: "string" },
+ frames: { type: "array", items: { type: "string" } },
+ },
+ },
+ render: (_args, value) =>
+ value?.ok === true
+ ? [{ type: "text", text: "抽了 " + value.frames.length + " 帧，用 read_image 一张张看：" + String.fromCharCode(10) + value.frames.join(String.fromCharCode(10)) }]
+ : [{ type: "text", text: value?.note ?? "没抽成。" }],
+ },
+ async execute(args) {
+ const src = String(args?.file ?? "").trim()
+ const pick = src !== "" ? { file: src, url: "" } : lastVideo
+ if (pick === null || pick === undefined) {
+ return { ok: false, note: "手上没有视频 —— 他这条没带视频，或者插件重启把记录清了。", frames: [] }
+ }
+ const kUrl = String(pick.url ?? "")
+ const kFile = String(pick.file ?? "")
+ if (src === "" && kUrl === "" && kFile === "") {
+ return { ok: false, note: "这段视频没给可用地址，抽不了。", frames: [] }
+ }
+ const avail = await ffmpegAvailable()
+ if (!avail.ok) {
+ return { ok: false, note: "这台机器上没找到 ffmpeg（" + avail.note + "）。装一个，或者把环境变量 QQ_BOT_FFMPEG 指到 ffmpeg.exe 再重启。", frames: [] }
+ }
+
+ const stamp = Date.now()
+ const base = join(homedir(), ".dsh-qq-bot", "video-frames", String(stamp))
+ let localFile = src
+ try {
+ mkdirSync(base, { recursive: true })
+ if (localFile === "") {
+ const tmp = join(base, "source.mp4")
+ await downloadTo(kUrl, tmp)
+ localFile = tmp
+ }
+ } catch (err) {
+ return { ok: false, note: "视频下载失败：" + (err instanceof Error ? err.message : String(err)), frames: [] }
+ }
+
+ const got = await extractFrames(localFile, join(base, "frames"), { count: Number(args?.count) || 6 })
+ if (!got.ok) return { ok: false, note: got.note, frames: [] }
+ return { ok: true, note: "", frames: got.frames }
+ },
+ },
       {
         name: 'qq_api',
         description: `直接调 OneBot v11 接口 —— 常用之外那些都从这里走。
@@ -4763,7 +4913,9 @@ post 时配图用 autoImages=1~3，图由插件自己准备，你拿不到路径
               recordSessionEnd(uin, record, 'manual', usage?.percent ?? null)
             }
             sessions.clear()
-            saveMap()
+            // 有意清空 —— 必须 force，否则「内存空、磁盘有」的保护会把盘上的旧映射留下，
+            // 点完按钮再重启一次就又回到旧局了（2026-12-09 查这个功能时发现的）
+            saveMap(true)
             writeLog('INFO', '设置页清空了会话映射（旧局已记进会话履历）')
             sendJson(res, 200, { ok: true, note: '会话映射已清空，下一条消息会开新的一局；旧的那几局在「切回历史会话」里还能找到' })
             return

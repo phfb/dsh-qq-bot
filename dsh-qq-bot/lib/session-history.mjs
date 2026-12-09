@@ -35,6 +35,7 @@ export const REASON_TEXT = Object.freeze({
   'node-switch': '节点切换',
   gone: '会话失效',
   'switch-out': '手动切走',
+  restart: '定时重启换局',
   backfill: '历史遗留',
 })
 

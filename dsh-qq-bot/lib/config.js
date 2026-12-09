@@ -368,6 +368,16 @@ export const DEFAULTS = Object.freeze({
   hostGuardRestartDelaySec: 60,
 
   /**
+   * 定时整机重启之后，自动把 QQ 这一头换到全新的一局（2026-12-09 加）。
+   *
+   * 可选功能，默认关。开着的时候：hostguard 到点关机前在 `<dataDir>` 下写一个
+   * `restart-new-session.json`，插件下次启动读到它就清掉 QQ 的会话映射
+   * （旧局记进会话履历），他下一条消息进全新的一局 —— 等同于在面板上点
+   * 「清空会话（换新一局）」。
+   */
+  hostGuardNewSessionAfterRestart: false,
+
+  /**
    * hostguard 所在目录。留空 = 数据目录的同级 `hostguard\`。
    *
    * 留空是常态：hostguard.ps1 和插件的数据目录摆在一起（`<dataDir>\..\hostguard`），
@@ -635,6 +645,7 @@ export function parseConfig(raw) {
     hostGuardRestartDelaySec: Math.round(
       num(input.hostGuardRestartDelaySec, DEFAULTS.hostGuardRestartDelaySec, { min: 0, max: 3600 }),
     ),
+    hostGuardNewSessionAfterRestart: input.hostGuardNewSessionAfterRestart === true,
     hostGuardDir: typeof input.hostGuardDir === 'string' ? input.hostGuardDir.trim() : '',
   }
 

@@ -88,7 +88,7 @@ const statePayload = {
   logTail: '',
 }
 
-test('QQ 面板渲染：12 组、63 个字段，缺的组都回来了', () => {
+test('QQ 面板渲染：12 组、64 个字段，缺的组都回来了', () => {
   const { regs } = loadClient(['bot', statePayload, statePayload.config])
   const main = regs.find((r) => r.spec.name === 'main')
   assert.ok(main, '没有注册主面板')
@@ -112,7 +112,8 @@ test('QQ 面板渲染：12 组、63 个字段，缺的组都回来了', () => {
   // 2026-11-02：50 → 56，新增 6 个「换节点换新对话」的字段
   // 2026-11-03：56 → 63，新增 7 个「宿主守护」（开机拉起 + 定时重启）的字段
   //             —— 当时只加了 schema 没改这里，这两个数字一直红着，2026-11-07 补齐
-  assert.equal(new Set(fieldKeys).size, 63, `字段数不对：${new Set(fieldKeys).size}`)
+  // 2026-12-09：63 → 64，宿主守护组加「重启后换新对话」
+  assert.equal(new Set(fieldKeys).size, 64, `字段数不对：${new Set(fieldKeys).size}`)
   for (const must of [
     'qzoneDiaryEnabled',
     'qzonePollTriggerPercent',

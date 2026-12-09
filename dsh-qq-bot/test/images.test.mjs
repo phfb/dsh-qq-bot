@@ -417,7 +417,7 @@ test('buildInboundText: 退回路径模式时给绝对路径 + read_image 指令
   assert.match(t, /read_image/)
 })
 
-test('buildInboundText: 文件给路径，语音、视频明说做不到', () => {
+test('buildInboundText: 文件给路径，语音明说做不到，视频让她先抽帧', () => {
   const t = buildInboundText('', {
     images: [],
     files: [{ path: 'D:\\files\\a.pdf', name: 'a.pdf', bytes: 4096 }],
@@ -426,7 +426,8 @@ test('buildInboundText: 文件给路径，语音、视频明说做不到', () =>
   })
   assert.match(t, /a\.pdf/)
   assert.match(t, /听不了音频/)
-  assert.match(t, /看不了视频/)
+  // 2026-11-22 视频改成先抽帧（qq_video_frames），这句文案跟着变了，断言当时没跟着改
+  assert.match(t, /qq_video_frames/)
   assert.ok(!t.includes('我听懂了'))
 })
 
