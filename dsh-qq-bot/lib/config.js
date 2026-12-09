@@ -7,6 +7,8 @@
  * 设计原则：配置错了只 warn，绝不 throw —— 一个聊天插件不该让宿主起不来。
  */
 
+import { normalizeEffort, normalizeModelRefs } from './bot-model.mjs'
+
 /** 所有默认值集中在这里，README 里的表格与这份对象一一对应。 */
 export const DEFAULTS = Object.freeze({
   /** OneBot v11 WebSocket 地址（SnowLuma 的 wsServers）。 */
@@ -377,6 +379,33 @@ export const DEFAULTS = Object.freeze({
    */
   hostGuardNewSessionAfterRestart: false,
 
+  /* ── 固定的模型 / 思考程度（2026-12-09 加）──────────────────────────────
+   *
+   * 起因：DSH 的默认模型是全局的。每次重启它回到 profile 默认值，别的插件
+   * （dsh-model-override）还会按它自己的目标改所有会话 —— QQ 这一头就被带着走，
+   * 上一秒 v4-pro、下一秒换人，思考档位也跟着丢。
+   *
+   * 这四项让 QQ 这一局**只认自己的设定**：每轮对话前检查一次，不一致就改回来。
+   */
+
+  /** 主用模型，写成 `provider/model`。空串 = 跟随 DSH 当前的默认模型。 */
+  botModel: '',
+
+  /** 备用模型列表（`provider/model`）。主用不在宿主的目录里时，按顺序往下找第一个能用的。 */
+  botModelFallbacks: [],
+
+  /**
+   * 思考程度：minimal / low / medium / high（具体档位以模型声明为准）。
+   * 空串 = 跟随 DSH 默认；默认 high 是原来写死的那个档位，升级不改变行为。
+   */
+  botReasoningEffort: 'high',
+
+  /**
+   * 每轮对话前检测并纠正。关掉 = 只在新建 / 换局时设一次，之后不再管
+   * （别的插件把它改走就改走了）。默认开 —— 这个功能存在的理由就是「别被改走」。
+   */
+  botModelLock: true,
+
   /**
    * hostguard 所在目录。留空 = 数据目录的同级 `hostguard\`。
    *
@@ -647,6 +676,20 @@ export function parseConfig(raw) {
     ),
     hostGuardNewSessionAfterRestart: input.hostGuardNewSessionAfterRestart === true,
     hostGuardDir: typeof input.hostGuardDir === 'string' ? input.hostGuardDir.trim() : '',
+
+    /* ── 固定的模型 / 思考程度（2026-12-09 加）──
+       模型一律规范成 `provider/model`；写错格式的条目会被丢掉并记一条 problem，
+       而不是让整份配置退成默认（他填了三个只错一个，另外两个还得用）。 */
+    botModel: normalizeModelRefs(input.botModel)[0] ?? '',
+    botModelFallbacks: (() => {
+      const refs = normalizeModelRefs(input.botModelFallbacks)
+      if (typeof input.botModelFallbacks === 'string' && input.botModelFallbacks.trim() !== '' && refs.length === 0) {
+        problems.push(`备用模型列表「${input.botModelFallbacks}」里没有一条能认出来的（要写成 provider/model），已忽略`)
+      }
+      return refs
+    })(),
+    botReasoningEffort: normalizeEffort(input.botReasoningEffort),
+    botModelLock: input.botModelLock !== false,
   }
 
   // 2026-10-27：shortMax / longMin 不再参与切分，那条互相拉扯的校验也一起去掉了。

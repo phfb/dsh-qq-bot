@@ -417,6 +417,47 @@ export const BOT_GROUPS = [
           + '和 hostguard.ps1 自己的默认位置一致',
       },
     ],
+  },
+  {
+    title: '模型（固定）',
+    hint:
+      'DSH 的默认模型是全局的：每次重启它会回到 profile 里的默认值，别的插件（比如 dsh-model-override）'
+      + '也会按自己的目标改所有会话。这一组只钉住 QQ 这一头 —— 每轮对话前检查一次，'
+      + '不一致就改回来，别的地方一个字都不动。',
+    fields: [
+      {
+        key: 'botModelLock',
+        path: 'botModelLock',
+        label: '每轮检查并纠正',
+        type: 'bool',
+        hint: '开着：每条消息进来前比对一次，模型 / 思考程度被改过就改回来。'
+          + '关掉：只在新建会话、换局时设一次，之后别的插件改走就改走了',
+      },
+      {
+        key: 'botModel',
+        path: 'botModel',
+        label: '主用模型',
+        type: 'model',
+        hint: '空 = 跟随 DSH 当前的默认模型。下拉里的候选是宿主 llm 服务报上来的，'
+          + '选完存成 provider/model',
+      },
+      {
+        key: 'botModelFallbacks',
+        path: 'botModelFallbacks',
+        label: '备用模型（按顺序，逗号分隔）',
+        type: 'list',
+        placeholder: 'provider/model, provider/model',
+        hint: '主用模型下线 / 目录里查不到时按顺序往下找第一个能用的。留空 = 只用主用那个',
+      },
+      {
+        key: 'botReasoningEffort',
+        path: 'botReasoningEffort',
+        label: '思考程度',
+        type: 'effort',
+        hint: '空 = 跟随 DSH 默认。档位以模型自己声明的为准（常见：minimal / low / medium / high），'
+          + '默认 high，和以前写死的那个一样',
+      },
+    ],
   }
 ];
 

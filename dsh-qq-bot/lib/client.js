@@ -185,6 +185,60 @@ window.__ModuleLoader__.load({
           value: Array.isArray(raw) ? raw.join(', ') : '',
           placeholder: item.placeholder || '填你自己的 QQ 号',
         }))
+      } else if (item.type === 'model') {
+        /* 模型下拉（2026-12-09）：候选是宿主 llm 服务报上来的 provider / model。
+           目录读不到就只剩「跟随默认」一项 —— 那种时候把当前值原样显示出来，
+           别让人以为自己填的丢了。 */
+        var catalogList = Array.isArray(props.catalog) ? props.catalog : []
+        var curModel = raw === undefined || raw === null ? '' : String(raw)
+        var modelSeen = {}
+        var modelOptions = [h('option', { key: '__none', value: '' },
+          catalogList.length === 0 ? '（读不到模型目录 —— 先保存一次再看）' : '（跟随 DSH 默认）')]
+        for (var pi = 0; pi < catalogList.length; pi += 1) {
+          var prov = catalogList[pi] || {}
+          var provId = String(prov.id || '')
+          var provName = String(prov.name || provId)
+          var models = Array.isArray(prov.models) ? prov.models : []
+          for (var mi = 0; mi < models.length; mi += 1) {
+            var mdl = models[mi] || {}
+            var mdlId = String(mdl.id || '')
+            if (provId === '' || mdlId === '') continue
+            var ref = provId + '/' + mdlId
+            if (modelSeen[ref] === true) continue
+            modelSeen[ref] = true
+            modelOptions.push(h('option', { key: ref, value: ref },
+              provName + ' · ' + String(mdl.name || mdlId)))
+          }
+        }
+        if (curModel !== '' && modelSeen[curModel] !== true) {
+          modelOptions.push(h('option', { key: '__cur', value: curModel }, curModel + '（当前值，目录里没有）'))
+        }
+        control = h('select', {
+          className: 'qqbot-input',
+          value: curModel,
+          onChange: function (event) { onChange(fieldKey, event.target.value) },
+        }, modelOptions)
+      } else if (item.type === 'effort') {
+        var effortList = Array.isArray(props.efforts) && props.efforts.length > 0
+          ? props.efforts
+          : ['minimal', 'low', 'medium', 'high']
+        var curEffort = raw === undefined || raw === null ? '' : String(raw)
+        var effortSeen = {}
+        var effortOptions = [h('option', { key: '__none', value: '' }, '（跟随 DSH 默认）')]
+        for (var ei = 0; ei < effortList.length; ei += 1) {
+          var eff = String(effortList[ei] || '')
+          if (eff === '' || effortSeen[eff] === true) continue
+          effortSeen[eff] = true
+          effortOptions.push(h('option', { key: eff, value: eff }, eff))
+        }
+        if (curEffort !== '' && effortSeen[curEffort] !== true) {
+          effortOptions.push(h('option', { key: '__cur', value: curEffort }, curEffort + '（当前值）'))
+        }
+        control = h('select', {
+          className: 'qqbot-input',
+          value: curEffort,
+          onChange: function (event) { onChange(fieldKey, event.target.value) },
+        }, effortOptions)
       } else {
         control = h('input', Object.assign({}, common, {
           type: item.type === 'password' ? 'password' : item.type === 'number' ? 'number' : 'text',
@@ -442,6 +496,19 @@ window.__ModuleLoader__.load({
             : sessions.map(function (s) { return s.uin + ' → ' + s.sessionId + '（第 ' + s.generation + ' 局）' }).join('；')),
           h('span', null, '表情图库'),
           h('span', null, String(runtime.memes || 0) + ' 张（' + (form.memesDir || state.dataDir + '/memes') + '）'),
+          h('span', null, '模型'),
+          h('span', null, (function () {
+            var m = state && state.model ? state.model : null
+            if (m === null || m.target === null || m.target === undefined) {
+              return m !== null && m.locked === false ? '锁定关 · 跟随 DSH 默认' : '跟随 DSH 默认（没有可用的目标）'
+            }
+            var t = m.target.provider + '/' + m.target.model + (m.target.effort ? ' · ' + m.target.effort : '')
+            var c = m.current
+            var cText = c === null || c === undefined
+              ? '（这一局还没跑过请求）'
+              : c.provider + '/' + c.model + (c.effort ? ' · ' + c.effort : '')
+            return (m.locked === false ? '锁定关 · ' : '锁定 · ') + '目标 ' + t + '　现在 ' + cText
+          })()),
           h('span', null, '配置文件'),
           h('span', null, state.configFile)),
 
@@ -507,6 +574,8 @@ window.__ModuleLoader__.load({
                 form: form,
                 onChange: onChange,
                 accounts: accounts,
+                catalog: state && Array.isArray(state.catalog) ? state.catalog : [],
+                efforts: state && state.model && Array.isArray(state.model.efforts) ? state.model.efforts : [],
                 reading: reading,
                 onReadAccounts: readAccounts,
               })

@@ -88,7 +88,7 @@ const statePayload = {
   logTail: '',
 }
 
-test('QQ 面板渲染：12 组、64 个字段，缺的组都回来了', () => {
+test('QQ 面板渲染：13 组、68 个字段，缺的组都回来了', () => {
   const { regs } = loadClient(['bot', statePayload, statePayload.config])
   const main = regs.find((r) => r.spec.name === 'main')
   assert.ok(main, '没有注册主面板')
@@ -113,7 +113,8 @@ test('QQ 面板渲染：12 组、64 个字段，缺的组都回来了', () => {
   // 2026-11-03：56 → 63，新增 7 个「宿主守护」（开机拉起 + 定时重启）的字段
   //             —— 当时只加了 schema 没改这里，这两个数字一直红着，2026-11-07 补齐
   // 2026-12-09：63 → 64，宿主守护组加「重启后换新对话」
-  assert.equal(new Set(fieldKeys).size, 64, `字段数不对：${new Set(fieldKeys).size}`)
+  // 2026-12-09：64 → 68 + 13 组，新增「模型（固定）」4 个字段
+  assert.equal(new Set(fieldKeys).size, 68, `字段数不对：${new Set(fieldKeys).size}`)
   for (const must of [
     'qzoneDiaryEnabled',
     'qzonePollTriggerPercent',
@@ -140,8 +141,9 @@ test('QQ 面板渲染：三整组缺失问题不会悄悄复发', () => {
   const titles = inner
     .map((n) => (n.props && typeof n.props.className === 'string' && n.props.className.includes('qqbot-group-title') ? n.children[0] : null))
     .filter((t) => typeof t === 'string')
-  // 11 → 12：2026-11-03 加了「宿主守护」那一组；12 → 13 的余量留给下一次加组的人
-  assert.equal(titles.length, 12, `组数不对：${titles.length}（${titles.join(' / ')}）`)
+  // 11 → 12：2026-11-03 加了「宿主守护」那一组
+  // 12 → 13：2026-12-09 加了「模型（固定）」那一组
+  assert.equal(titles.length, 13, `组数不对：${titles.length}（${titles.join(' / ')}）`)
 })
 
 

@@ -71,6 +71,7 @@ import {
   saveHistory,
 } from './session-history.mjs'
 import { clearRestartMarker, inspectRestartMarker, restartMarkerPath } from './restart-new-session.mjs'
+import { collectEfforts, pickTarget, sameSelection } from './bot-model.mjs'
 
 /** cordis 插件名。 */
 export const name = 'dsh-qq-bot'
@@ -656,44 +657,199 @@ export function apply(ctx, rawConfig) {
    */
   const lastInbound = new Map()
 
-  /** 已经设过思考等级的会话（每个会话只设一次，别每轮都往会话里写一条 selection）。 */
-  const effortApplied = new Set()
+  /* ── 固定的模型 / 思考程度（2026-12-09 加）────────────────────────────────
+   *
+   * 起因：DSH 的默认模型是**全局**的。重启后它回到 profile 里的默认值，
+   * dsh-model-override 这类插件还会按自己的目标改所有会话 —— QQ 这一头就被
+   * 带着走（他原话：「每次重启后默认对话模型都会被改变，很难受」）。
+   *
+   * 所以这一块只做一件事：把**这个 QQ 会话**钉在他指定的模型和思考程度上，
+   * 每轮对话前比对一次，不一致就改回来。别人的会话一个字都不动
+   * （不用 model-override 的 applySelection —— 那个是对所有活会话生效的）。
+   *
+   * 三个边界：
+   *  1. 只在有活 agent 的时候设。冷会话设了也可能丢，等它恢复后这一轮再设。
+   *  2. 已经一致就什么都不写 —— 每轮都往会话里写一条 selection 会污染日志和缓存。
+   *  3. 失败只记日志（同一个会话 60 秒最多一条），绝不影响聊天。
+   */
+
+  /** 模型目录缓存。llm.listProviders() 是异步的，别每轮都去问一遍。 */
+  let modelCatalogCache = { at: 0, list: [] }
+  const MODEL_CATALOG_TTL_MS = 60_000
+  /** 同一个会话的纠正失败日志，60 秒最多一条。 */
+  const modelWarnAt = new Map()
 
   /**
-   * 只给她这一局设思考等级，别人的会话一个都不动。
+   * 去宿主问一次 provider / model 目录。
+   * 失败返回上一次的缓存（没有就是空数组）—— 目录读不到不该让锁定功能失效，
+   * 那种时候 pickTarget 会退回「用配置里写的原始值」。
    *
-   * 走 sessionController.selectModel（按 sessionId 定位），不用 dsh-model-override 的
-   * applySelection —— 那个是对所有活会话生效的，会把用户自己的 DSH 对话一起顶掉。
+   * @param {boolean} [force]
+   * @returns {Promise<Array<{id:string, name?:string, models:Array<{id:string, name?:string, efforts:string[]}>}>>}
+   */
+  async function readModelCatalog(force = false) {
+    if (!force && Date.now() - modelCatalogCache.at < MODEL_CATALOG_TTL_MS) return modelCatalogCache.list
+    const llm = ctx.get('llm')
+    if (!llm || typeof llm.listProviders !== 'function') return modelCatalogCache.list
+    try {
+      const providers = await llm.listProviders()
+      const out = []
+      for (const raw of Array.isArray(providers) ? providers : []) {
+        const id = String(raw?.id ?? raw?.provider ?? raw?.route ?? '').trim()
+        if (id === '') continue
+        let models = []
+        try {
+          models = typeof llm.listModels === 'function' ? await llm.listModels(id) : []
+        } catch {
+          models = []
+        }
+        out.push({
+          id,
+          name: String(raw?.displayName ?? raw?.name ?? id),
+          models: (Array.isArray(models) ? models : [])
+            .map((m) => ({
+              id: String(m?.id ?? m?.model ?? '').trim(),
+              name: String(m?.name ?? m?.id ?? ''),
+              efforts: Object.keys(m?.reasoningEfforts ?? {}),
+            }))
+            .filter((m) => m.id !== ''),
+        })
+      }
+      modelCatalogCache = { at: Date.now(), list: out }
+    } catch (err) {
+      writeLog('WARN', `读模型目录失败（用上一次的）：${err instanceof Error ? err.message : String(err)}`)
+    }
+    return modelCatalogCache.list
+  }
+
+  /** 这一局现在实际挂着哪个模型（先看「待生效」，再看「上一次请求真用的」）。 */
+  function sessionSelection(agent) {
+    const projections = ctx.get('sessionProjections')
+    try {
+      const state = projections?.stateOf?.(agent?.session, 'modelSelection')
+      const pending = state?.pending ?? null
+      if (pending !== null && typeof pending?.provider === 'string' && pending.provider !== '') {
+        return {
+          provider: pending.provider,
+          model: String(pending.model ?? ''),
+          effort: pending.reasoningEffort === undefined ? '' : String(pending.reasoningEffort),
+        }
+      }
+    } catch {
+      // projection 没注册：退回看请求头
+    }
+    try {
+      const cfg = agent?.session?.requestHeader?.()?.config ?? null
+      if (cfg !== null && cfg !== undefined && typeof cfg.provider === 'string' && cfg.provider !== '') {
+        return {
+          provider: cfg.provider,
+          model: String(cfg.model ?? ''),
+          effort: cfg.reasoningEffort === undefined ? '' : String(cfg.reasoningEffort),
+        }
+      }
+    } catch {
+      // 会话还没跑过任何请求
+    }
+    return null
+  }
+
+  /** 算出这一局该用什么（配置优先，配置空则跟随 DSH 默认）。 */
+  async function resolveBotTarget() {
+    const dm = ctx.get('agentDefaultModel')
+    const fallbackSel = dm && typeof dm.currentSelection === 'function' ? dm.currentSelection() : null
+    const refs = [config.botModel, ...(Array.isArray(config.botModelFallbacks) ? config.botModelFallbacks : [])]
+      .filter((s) => typeof s === 'string' && s !== '')
+    const input = { modelRefs: refs, effort: config.botReasoningEffort, defaultSelection: fallbackSel }
+
+    // 先用缓存目录算。命中缓存时不碰宿主，消息路径上不额外等一次 IPC。
+    let target = pickTarget({ ...input, catalog: modelCatalogCache.list })
+    // 配了模型、但缓存里查不到（目录还没读过 / 模型刚加进去）→ 强制刷一次再算
+    if (target !== null && refs.length > 0 && target.fallback) {
+      target = pickTarget({ ...input, catalog: await readModelCatalog(true) })
+    }
+    return target
+  }
+
+  /**
+   * 检查 + 纠正。
    *
-   * 失败不影响聊天：老宿主没这个接口、或者 provider 不认这个档位，记一条日志就跳过。
+   * @param {string} sessionId
+   * @param {string} why 日志里写清楚是哪个时机（新建 / 换局后 / 入站 / 定时校正）
+   * @param {'turn'|'once'} [mode]
+   *   turn = 每轮检查（受 botModelLock 管）；once = 新建 / 换局这种一次性场合，锁不锁都设
+   * @returns {Promise<{ok:boolean, changed:boolean, target?:object|null, note?:string}>}
+   */
+  async function ensureBotModel(sessionId, why, mode = 'turn') {
+    if (typeof sessionId !== 'string' || sessionId === '') return { ok: false, changed: false }
+    if (mode === 'turn' && !config.botModelLock) return { ok: true, changed: false, note: '锁定关着' }
+
+    const agents = ctx.get('agents')
+    const agent = typeof agents?.get === 'function' ? (agents.get(sessionId) ?? null) : null
+    // 冷会话先不设：等它恢复（ensureSession 里那条路）之后这一轮会再走一遍
+    if (agent === null) return { ok: false, changed: false, note: '会话还没活' }
+
+    const target = await resolveBotTarget()
+    if (target === null) return { ok: false, changed: false, note: '没有可用的目标模型' }
+
+    const current = sessionSelection(agent)
+    if (sameSelection(current, target)) return { ok: true, changed: false, target }
+
+    const service = ctx.get('sessionController')
+    if (!service || typeof service.selectModel !== 'function') {
+      return { ok: false, changed: false, target, note: '宿主没有 sessionController.selectModel' }
+    }
+    try {
+      await service.selectModel({
+        sessionId,
+        provider: target.provider,
+        model: target.model,
+        ...(target.effort === '' ? {} : { reasoningEffort: target.effort }),
+      })
+      const from = current === null ? '（还没跑过请求）' : `${current.provider}/${current.model}${current.effort ? ' ' + current.effort : ''}`
+      writeLog(
+        'INFO',
+        `模型校正（${why}）：${from} → ${target.provider}/${target.model}${target.effort ? ' ' + target.effort : ''}` +
+          (target.fallback ? '（目录里查不到这个模型，按配置原样试）' : ''),
+      )
+      return { ok: true, changed: true, target }
+    } catch (err) {
+      const now = Date.now()
+      const last = modelWarnAt.get(sessionId) ?? 0
+      if (now - last > 60_000) {
+        modelWarnAt.set(sessionId, now)
+        writeLog(
+          'WARN',
+          `模型没设上（不影响聊天）：${err instanceof Error ? err.message : String(err)} —— 目标 ${target.provider}/${target.model}`,
+        )
+      }
+      return { ok: false, changed: false, target, note: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /** 把 ensureBotModel 包成「不 await、也不抛」的那种调用（给同步路径用）。 */
+  function ensureBotModelSoon(sessionId, why, mode = 'turn') {
+    void ensureBotModel(sessionId, why, mode).catch(() => {})
+  }
+
+  /** 对映射里所有会话校正一遍（启动后、每 60 秒各一次）。 */
+  async function catchUpBotModels(why) {
+    for (const [, record] of sessions) {
+      if (typeof record?.sessionId !== 'string' || record.sessionId === '') continue
+      await ensureBotModel(record.sessionId, why, 'turn')
+    }
+  }
+
+  /**
+   * 只给她这一局设思考等级 / 模型，别人的会话一个都不动。
+   *
+   * 2026-12-09 起它只是 ensureBotModel 的旧名字：模型和档位都按配置来，
+   * 不再写死 TASK_REASONING_EFFORT（那个常量留着当默认值的来源）。
    *
    * @param {string} sessionId
    * @param {string} why 日志里说明是哪个时机设的（复用活会话 / 新建 / 换局后）
    */
   async function applyTaskEffort(sessionId, why) {
-    if (TASK_REASONING_EFFORT === '') return
-    if (typeof sessionId !== 'string' || sessionId === '') return
-    if (effortApplied.has(sessionId)) return
-    const service = ctx.get('sessionController')
-    const selection = ctx.get('agentDefaultModel')?.currentSelection?.() ?? {}
-    if (!service || typeof service.selectModel !== 'function') return
-    if (typeof selection.provider !== 'string' || typeof selection.model !== 'string') return
-    // 先记上再设：失败了也别每轮重试，一轮一条 WARN 会淹掉日志
-    effortApplied.add(sessionId)
-    try {
-      await service.selectModel({
-        sessionId,
-        provider: selection.provider,
-        model: selection.model,
-        reasoningEffort: TASK_REASONING_EFFORT,
-      })
-      writeLog('INFO', `给她这一局设了 ${TASK_REASONING_EFFORT} 思考（${why}，只影响这一局）`)
-    } catch (err) {
-      writeLog(
-        'WARN',
-        `思考等级没设上（不影响聊天）：${err instanceof Error ? err.message : String(err)}`,
-      )
-    }
+    await ensureBotModel(sessionId, why, 'once')
   }
   /** 限流器按 uin 分 */
   const limiters = new Map()
@@ -1700,6 +1856,49 @@ export function apply(ctx, rawConfig) {
     return
   }
 
+  /* ── 模型锁定的两个兜底（2026-12-09）─────────────────────────────────────
+   *
+   * 启动后校正一次：DSH 刚起来时 agentDefaultModel 是 profile 默认值，
+   * 而 QQ 那几局恢复出来还带着上次的 selection —— 先对齐一次，别等第一条消息。
+   *
+   * 之后每 60 秒扫一遍：dsh-model-override 是每 20 秒按它自己的目标改所有会话的，
+   * 只在「他发消息」时纠正的话，两轮消息之间 QQ 这一局会被它带走 ——
+   * 下一条消息进来再改回来，表面能用，实际每轮都在来回跳。
+   *
+   * 一致的时候一个字都不写（ensureBotModel 里先比对再动手），所以这个定时器
+   * 正常情况下是静默的。 */
+  if (config.botModelLock) {
+    setTimeout(() => {
+      void resolveBotTarget()
+        .then((t) => {
+          writeLog(
+            'INFO',
+            '模型锁定：开，目标 ' +
+              (t === null
+                ? '（跟随 DSH 默认 —— 拿不到默认模型，先不锁）'
+                : `${t.provider}/${t.model}${t.effort === '' ? '（档位跟随默认）' : ' ' + t.effort}`),
+          )
+        })
+        .catch(() => {})
+      void catchUpBotModels('启动校正').catch((err) => {
+        writeLog('WARN', `启动模型校正失败：${err instanceof Error ? err.message : String(err)}`)
+      })
+    }, 8000)
+    const modelTimer = setInterval(() => {
+      void catchUpBotModels('定时校正').catch(() => {})
+    }, 60_000)
+    if (typeof modelTimer.unref === 'function') modelTimer.unref()
+    ctx.effect(() => () => {
+      try {
+        clearInterval(modelTimer)
+      } catch {
+        // 关不掉就算了
+      }
+    }, 'dsh-qq-bot: model lock timer')
+  } else {
+    writeLog('INFO', '模型锁定：关（只在新建会话 / 换局时设一次，之后不管别的插件怎么改）')
+  }
+
   /** 取某个 uin 的 DSH 会话；没有就创建。 */
   /* ── 说说配图（2026-10-27）─────────────────────────────────────
      为什么图由插件备、而不是让她自己找：
@@ -1934,7 +2133,7 @@ export function apply(ctx, rawConfig) {
     }
     const message = createTaskMessage({ text, reason, kind: taskSourceKind() })
     const session = agent.session ?? null
-    void applyTaskEffort(session?.id, '派活')
+    ensureBotModelSoon(session?.id, '派活', 'turn')
     agent.followup(message)
     const confirmed = await confirmDelivery(session, reason)
     watchDelivery(session, reason)
@@ -2797,7 +2996,9 @@ export function apply(ctx, rawConfig) {
     queueDepth.set(userId, depth + 1)
     try {
       const record = await ensureSession(userId)
-      void applyTaskEffort(record.sessionId, '入站')
+      // 每轮对话前校正模型 / 思考程度（2026-12-09）。一致时是纯比较，不等任何东西；
+      // 只有真被改过才走一次 selectModel —— 所以这里可以放心 await。
+      await ensureBotModel(record.sessionId, '入站', 'turn')
       const agent = record.agent
       if (!agent || typeof agent.followup !== 'function') {
         writeLog('ERROR', `会话 ${record.sessionId} 没有 followup 方法，消息丢弃`)
@@ -3047,12 +3248,13 @@ export function apply(ctx, rawConfig) {
     try {
       /** @type {Record<string, unknown>} */
       const request = { sessionId, provider: prev.provider, model: prev.model }
-      /* 档位兜底：这一局本来就是我们按 TASK_REASONING_EFFORT 设的。
-         万一 prev 里没带上档位（selection 当时没给），也不能就这么留在 off —— 那等于永久关思考。 */
+      /* 档位兜底：先回到看门狗关思考之前的那个档位；prev 里没带档位就用配置里的
+         目标档位（2026-12-09 起配置优先，写死的 TASK_REASONING_EFFORT 只当最后兜底），
+         绝不能就这么留在 off —— 那等于永久关思考。 */
       const back =
         typeof prev.reasoningEffort === 'string' && prev.reasoningEffort !== ''
           ? prev.reasoningEffort
-          : TASK_REASONING_EFFORT
+          : config.botReasoningEffort || TASK_REASONING_EFFORT
       if (back !== '') request.reasoningEffort = back
       await service.selectModel(request)
       state.switchedOff = false
@@ -4847,7 +5049,31 @@ post 时配图用 autoImages=1~3，图由插件自己准备，你拿不到路径
         const route = (req.url ?? '').split('?')[0].slice(API_PREFIX.length) || '/'
         try {
           if (route === '/state' && req.method === 'GET') {
-            sendJson(res, 200, collectState())
+            /* 模型目录 / 目标 / 档位候选一起发给面板（2026-12-09）：
+               面板上的「主用模型」「思考程度」两个下拉靠它画。
+               目录读不到就发空数组，面板会退回手填。 */
+            const catalog = await readModelCatalog()
+            const dm = ctx.get('agentDefaultModel')
+            const sel = dm && typeof dm.currentSelection === 'function' ? dm.currentSelection() : null
+            const refs = [config.botModel, ...(Array.isArray(config.botModelFallbacks) ? config.botModelFallbacks : [])]
+              .filter((s) => typeof s === 'string' && s !== '')
+            const target = pickTarget({ modelRefs: refs, effort: config.botReasoningEffort, catalog, defaultSelection: sel })
+            sendJson(res, 200, {
+              ...collectState(),
+              catalog,
+              model: {
+                locked: config.botModelLock,
+                target,
+                efforts: collectEfforts(catalog),
+                // 这一局现在实际挂着的（面板上对账用）
+                current: (() => {
+                  const first = [...sessions.values()][0] ?? null
+                  if (first === null) return null
+                  const agent = typeof ctx.get('agents')?.get === 'function' ? ctx.get('agents').get(first.sessionId) : null
+                  return agent === null || agent === undefined ? null : sessionSelection(agent)
+                })(),
+              },
+            })
             return
           }
           if (route === '/save' && req.method === 'POST') {
