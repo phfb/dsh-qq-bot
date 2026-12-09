@@ -419,11 +419,11 @@ export const BOT_GROUPS = [
     ],
   },
   {
-    title: '模型（固定）',
+    title: '模型（锁定）',
     hint:
       'DSH 的默认模型是全局的：每次重启它会回到 profile 里的默认值，别的插件（比如 dsh-model-override）'
       + '也会按自己的目标改所有会话。这一组只钉住 QQ 这一头 —— 每轮对话前检查一次，'
-      + '不一致就改回来，别的地方一个字都不动。',
+      + '不一致就改回来，别的地方一个字都不动。下拉里的模型全部来自宿主 llm 服务，插件不写死。',
     fields: [
       {
         key: 'botModelLock',
@@ -454,8 +454,8 @@ export const BOT_GROUPS = [
         path: 'botReasoningEffort',
         label: '思考程度',
         type: 'effort',
-        hint: '空 = 跟随 DSH 默认。档位以模型自己声明的为准（常见：minimal / low / medium / high），'
-          + '默认 high，和以前写死的那个一样',
+        hint: '留空 = 跟随 DSH 当前的默认档位。下拉里的候选是宿主目录里各模型自己声明的'
+          + '（bit 那边是 off / low / high / max），插件不写死任何档位；目录读不到时可以手填',
       },
     ],
   }

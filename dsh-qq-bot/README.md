@@ -298,7 +298,12 @@ DSH 的默认模型是**全局**的：重启后回到 profile 里的默认值，
 | `botModelLock` | `true` | 每轮对话前检查并纠正 |
 | `botModel` | `''` | 主用模型，`provider/model`。空 = 跟随 DSH 当前默认 |
 | `botModelFallbacks` | `[]` | 备用模型（按顺序）。主用不在宿主目录里时往下找第一个能用的 |
-| `botReasoningEffort` | `'high'` | 思考程度。空 = 跟随默认 |
+| `botReasoningEffort` | `''` | 思考程度。空 = 跟随 DSH 当前的默认档位 |
+
+**下拉里的东西全部来自宿主，插件不写死**：模型候选是 `llm.listProviders()` /
+`llm.listModels()`，档位候选是目录里各模型自己声明的（bit 是 off/low/high/max，
+别的渠道可能是 minimal/medium）。目录读不到的时候两个下拉都会退成
+「跟随默认 + 手填输入框」，你照样能填 `provider/model` 和档位名。
 
 三个检查点：
 

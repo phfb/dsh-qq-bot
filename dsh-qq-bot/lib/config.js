@@ -395,10 +395,11 @@ export const DEFAULTS = Object.freeze({
   botModelFallbacks: [],
 
   /**
-   * 思考程度：minimal / low / medium / high（具体档位以模型声明为准）。
-   * 空串 = 跟随 DSH 默认；默认 high 是原来写死的那个档位，升级不改变行为。
+   * 思考程度：minimal / low / medium / high / off / max ……
+   * **档位名不写死** —— 以模型自己在宿主目录里声明的为准（bit 是 off/low/high/max）。
+   * 留空 = 跟随 DSH 当前的默认档位（agentDefaultModel.currentSelection()）。
    */
-  botReasoningEffort: 'high',
+  botReasoningEffort: '',
 
   /**
    * 每轮对话前检测并纠正。关掉 = 只在新建 / 换局时设一次，之后不再管

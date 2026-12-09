@@ -5052,7 +5052,7 @@ post 时配图用 autoImages=1~3，图由插件自己准备，你拿不到路径
             /* 模型目录 / 目标 / 档位候选一起发给面板（2026-12-09）：
                面板上的「主用模型」「思考程度」两个下拉靠它画。
                目录读不到就发空数组，面板会退回手填。 */
-            const catalog = await readModelCatalog()
+            const catalog = await readModelCatalog(true)
             const dm = ctx.get('agentDefaultModel')
             const sel = dm && typeof dm.currentSelection === 'function' ? dm.currentSelection() : null
             const refs = [config.botModel, ...(Array.isArray(config.botModelFallbacks) ? config.botModelFallbacks : [])]

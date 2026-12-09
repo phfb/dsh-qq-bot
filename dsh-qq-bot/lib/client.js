@@ -213,18 +213,28 @@ window.__ModuleLoader__.load({
         if (curModel !== '' && modelSeen[curModel] !== true) {
           modelOptions.push(h('option', { key: '__cur', value: curModel }, curModel + '（当前值，目录里没有）'))
         }
-        control = h('select', {
-          className: 'qqbot-input',
-          value: curModel,
-          onChange: function (event) { onChange(fieldKey, event.target.value) },
-        }, modelOptions)
+        control = h('div', { style: { display: 'flex', gap: '6px' } },
+          h('select', {
+            className: 'qqbot-input',
+            value: curModel,
+            onChange: function (event) { onChange(fieldKey, event.target.value) },
+          }, modelOptions),
+          h('input', {
+            className: 'qqbot-input',
+            type: 'text',
+            value: curModel,
+            placeholder: '或手填 provider/model',
+            autoComplete: 'off',
+            onChange: function (event) { onChange(fieldKey, event.target.value) },
+          }))
       } else if (item.type === 'effort') {
-        var effortList = Array.isArray(props.efforts) && props.efforts.length > 0
-          ? props.efforts
-          : ['minimal', 'low', 'medium', 'high']
+        // 档位候选只认宿主目录里声明的（不预置 minimal/low/medium/high ——
+        // 各家档位名不一样，写死一份等于替宿主做主）。读不到就只剩「跟随默认」+ 手填。
+        var effortList = Array.isArray(props.efforts) ? props.efforts : []
         var curEffort = raw === undefined || raw === null ? '' : String(raw)
         var effortSeen = {}
-        var effortOptions = [h('option', { key: '__none', value: '' }, '（跟随 DSH 默认）')]
+        var effortOptions = [h('option', { key: '__none', value: '' },
+          effortList.length === 0 ? '（目录没报档位，可手填）' : '（跟随 DSH 默认）')]
         for (var ei = 0; ei < effortList.length; ei += 1) {
           var eff = String(effortList[ei] || '')
           if (eff === '' || effortSeen[eff] === true) continue
@@ -234,11 +244,20 @@ window.__ModuleLoader__.load({
         if (curEffort !== '' && effortSeen[curEffort] !== true) {
           effortOptions.push(h('option', { key: '__cur', value: curEffort }, curEffort + '（当前值）'))
         }
-        control = h('select', {
-          className: 'qqbot-input',
-          value: curEffort,
-          onChange: function (event) { onChange(fieldKey, event.target.value) },
-        }, effortOptions)
+        control = h('div', { style: { display: 'flex', gap: '6px' } },
+          h('select', {
+            className: 'qqbot-input',
+            value: curEffort,
+            onChange: function (event) { onChange(fieldKey, event.target.value) },
+          }, effortOptions),
+          h('input', {
+            className: 'qqbot-input',
+            type: 'text',
+            value: curEffort,
+            placeholder: '或手填档位',
+            autoComplete: 'off',
+            onChange: function (event) { onChange(fieldKey, event.target.value) },
+          }))
       } else {
         control = h('input', Object.assign({}, common, {
           type: item.type === 'password' ? 'password' : item.type === 'number' ? 'number' : 'text',

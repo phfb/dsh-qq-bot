@@ -14,7 +14,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  KNOWN_EFFORTS,
   catalogHas,
   collectEfforts,
   joinModelRef,
@@ -91,13 +90,15 @@ test('catalogHas：按 provider + model 精确匹配；空目录一律 false', (
   assert.equal(catalogHas(null, 'deepseek', 'deepseek-v4-pro'), false)
 })
 
-test('collectEfforts：常见档位在前，目录里的自定义档位补在后面', () => {
+test('collectEfforts：只认目录里声明过的档位，不预置任何写死的', () => {
   const efforts = collectEfforts(CATALOG)
-  for (const known of KNOWN_EFFORTS) assert.ok(efforts.includes(known), `缺了常见档位 ${known}`)
-  const custom = collectEfforts([{ id: 'p', models: [{ id: 'm', efforts: ['turbo', 'low'] }] }])
-  assert.ok(custom.includes('turbo'))
-  // low 只出现一次
-  assert.equal(custom.filter((e) => e === 'low').length, 1)
+  assert.deepEqual(efforts, ['low', 'medium', 'high'])
+  // bit 那种 off / max 也要照收
+  const bit = collectEfforts([{ id: 'bit', models: [{ id: 'm', efforts: ['off', 'low', 'high', 'max'] }] }])
+  assert.deepEqual(bit, ['off', 'low', 'high', 'max'])
+  // 目录读不到就是空的 —— 面板会退成「跟随默认 + 手填」
+  assert.deepEqual(collectEfforts([]), [])
+  assert.deepEqual(collectEfforts(null), [])
 })
 
 /* ───────────────────── 挑目标 ───────────────────── */
@@ -131,6 +132,34 @@ test('pickTarget：没配模型、默认也拿不到 → null（什么都别改�
   assert.equal(pickTarget({ modelRefs: [], effort: 'high', catalog: CATALOG, defaultSelection: { provider: '', model: '' } }), null)
 })
 
+test('pickTarget：档位留空时继承宿主默认档位（不写死）', () => {
+  const t = pickTarget({
+    modelRefs: ['deepseek/deepseek-flash'],
+    effort: '',
+    catalog: CATALOG,
+    defaultSelection: { provider: 'bit', model: 'x', reasoningEffort: 'max' },
+  })
+  assert.equal(t.effort, 'max')
+
+  // 宿主默认也没档位 → 留空，调用方就不比档位
+  const t2 = pickTarget({
+    modelRefs: ['deepseek/deepseek-flash'],
+    effort: '',
+    catalog: CATALOG,
+    defaultSelection: { provider: 'bit', model: 'x' },
+  })
+  assert.equal(t2.effort, '')
+
+  // 配置里写了就压过宿主默认
+  const t3 = pickTarget({
+    modelRefs: ['deepseek/deepseek-flash'],
+    effort: 'low',
+    catalog: CATALOG,
+    defaultSelection: { provider: 'bit', model: 'x', reasoningEffort: 'max' },
+  })
+  assert.equal(t3.effort, 'low')
+})
+
 /* ───────────────────── 一致性 ───────────────────── */
 
 test('sameSelection：模型不一致就是不一致', () => {
@@ -160,10 +189,10 @@ test('sameSelection：目标是 null 时永远算一致（没有目标就别动�
 
 /* ───────────────────── 配置解析 ───────────────────── */
 
-test('配置：默认值', () => {
+test('配置：默认值（档位默认留空 = 跟随宿主，不写死）', () => {
   assert.equal(DEFAULTS.botModel, '')
   assert.deepEqual(DEFAULTS.botModelFallbacks, [])
-  assert.equal(DEFAULTS.botReasoningEffort, 'high')
+  assert.equal(DEFAULTS.botReasoningEffort, '')
   assert.equal(DEFAULTS.botModelLock, true)
 })
 

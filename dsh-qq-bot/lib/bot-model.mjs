@@ -23,9 +23,6 @@
  * @typedef {{provider:string, model:string, effort:string}} Selection
  */
 
-/** 常见的思考档位，目录读不到时面板上也有得选。 */
-export const KNOWN_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high'])
-
 /**
  * 把一条模型引用拆成 provider / model。
  *
@@ -137,8 +134,11 @@ export function catalogHas(catalog, provider, model) {
 }
 
 /**
- * 目录里所有模型声明过的思考档位（去重、按常见顺序优先）。
- * 面板的下拉用它；读不到目录时退回 KNOWN_EFFORTS。
+ * 目录里所有模型声明过的思考档位（去重，按目录里出现的顺序）。
+ *
+ * **不预置任何档位**：档位名是 provider / 模型自己声明的（bit 那边是
+ * off/low/high/max，别的渠道可能是 minimal/medium）—— 写死一份就等于替宿主
+ * 做主了。目录读不到时返回空数组，面板会退成「跟随默认 + 手填」。
  *
  * @param {CatalogProvider[]} catalog
  * @returns {string[]}
@@ -146,19 +146,14 @@ export function catalogHas(catalog, provider, model) {
 export function collectEfforts(catalog) {
   const seen = new Set()
   const out = []
-  for (const known of KNOWN_EFFORTS) {
-    seen.add(known)
-    out.push(known)
-  }
-  if (Array.isArray(catalog)) {
-    for (const p of catalog) {
-      for (const m of Array.isArray(p?.models) ? p.models : []) {
-        for (const e of Array.isArray(m?.efforts) ? m.efforts : []) {
-          const id = String(e ?? '').trim().toLowerCase()
-          if (id === '' || seen.has(id)) continue
-          seen.add(id)
-          out.push(id)
-        }
+  if (!Array.isArray(catalog)) return out
+  for (const p of catalog) {
+    for (const m of Array.isArray(p?.models) ? p.models : []) {
+      for (const e of Array.isArray(m?.efforts) ? m.efforts : []) {
+        const id = String(e ?? '').trim().toLowerCase()
+        if (id === '' || seen.has(id)) continue
+        seen.add(id)
+        out.push(id)
       }
     }
   }
@@ -174,39 +169,43 @@ export function collectEfforts(catalog) {
  *   3. 配置里没列模型 → 用 DSH 当前的默认（defaultSelection）
  *   4. 连默认都拿不到 → null（调用方就什么都别改）
  *
+ * 思考档位：配置里留空 = **跟随 DSH 当前的默认档位**（defaultSelection.reasoningEffort），
+ * 而不是插件自己写死一个。宿主默认也读不到时才留空 —— 那种情况不比较档位。
+ *
  * @param {{modelRefs?: string[], effort?: string, catalog?: CatalogProvider[],
- *          defaultSelection?: {provider?:string, model?:string}|null}} input
+ *          defaultSelection?: {provider?:string, model?:string, reasoningEffort?:string}|null}} input
  * @returns {{provider:string, model:string, effort:string, fallback:boolean}|null}
  */
 export function pickTarget({ modelRefs = [], effort = '', catalog = [], defaultSelection = null } = {}) {
   const refs = Array.isArray(modelRefs) ? modelRefs : []
   const wanted = String(effort ?? '').trim()
+  const inherited = wanted === '' ? String(defaultSelection?.reasoningEffort ?? '').trim() : wanted
 
   if (refs.length > 0) {
     for (const ref of refs) {
       const parsed = splitModelRef(ref)
       if (parsed === null) continue
       if (catalogHas(catalog, parsed.provider, parsed.model)) {
-        return { provider: parsed.provider, model: parsed.model, effort: wanted, fallback: false }
+        return { provider: parsed.provider, model: parsed.model, effort: inherited, fallback: false }
       }
     }
     const first = splitModelRef(refs[0])
     if (first !== null) {
-      return { provider: first.provider, model: first.model, effort: wanted, fallback: true }
+      return { provider: first.provider, model: first.model, effort: inherited, fallback: true }
     }
   }
 
   const provider = String(defaultSelection?.provider ?? '').trim()
   const model = String(defaultSelection?.model ?? '').trim()
   if (provider === '' || model === '') return null
-  return { provider, model, effort: wanted, fallback: false }
+  return { provider, model, effort: inherited, fallback: false }
 }
 
 /**
  * 现在这一局是不是已经等于目标了。
  *
- * `effort` 为空 = 跟随默认，**不比较**思考档位（这时候只要模型对就算一致）；
- * 非空就必须一致 —— 这正是「思考程度被别的插件改回去了」要抓的那种情况。
+ * `effort` 为空 = 宿主默认档位也读不到（极少见），这时候不比档位；
+ * 只要非空就必须一致 —— 这正是「思考程度被别的插件改回去了」要抓的那种情况。
  *
  * @param {{provider?:string, model?:string, effort?:string}|null} current
  * @param {{provider:string, model:string, effort:string}|null} target
